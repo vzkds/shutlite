@@ -1,5 +1,35 @@
 # Mudanças
 
+## 2.2.1
+
+Correções de uma revisão geral do servidor e do painel.
+
+Desligamento e estado:
+
+- Um agendamento feito com `--dry-run` não é mais retomado pelo shutlite de verdade (que desligaria o PC). A simulação usa um arquivo de estado próprio.
+- Fechar a janela no X com um desligamento pendente agora entrega o que falta ao Windows, como o Ctrl+C e o `--stop` já faziam.
+- Se a entrega falha ao parar com `--stop`, o shutlite não tenta de novo escondido depois de avisar que o desligamento não vai acontecer.
+- "Agendar às 23:30" não desliga mais às 23:29:59, nem aparece como 23:29 no painel.
+- As mensagens de parada dizem "reinício" quando o agendamento é de reinício.
+
+Configuração e inicialização:
+
+- Um `config.json` com erro de digitação não é mais substituído por um novo: o shutlite aponta a linha do erro e não mexe no arquivo.
+- Abrir o `shutlite.exe` com ele já rodando abre o painel em vez de mostrar erro de porta em uso.
+- Com `--bind`, os endereços e o QR code mostram só o que responde de verdade.
+- Mensagens claras para `--port 0`, PIN sem aspas, pasta de dados sem permissão e falha no início automático.
+- Um pedido com JSON malformado recebe resposta de erro em vez de ter a conexão derrubada.
+
+Painel:
+
+- Um link de pareamento malformado não derruba mais a página.
+- A queda do Wi-Fi aparece em até uns 10 segundos; antes o painel podia seguir mostrando a contagem como garantida.
+- "Reinício agendado" não cobre mais o botão de tema em celulares.
+- No computador, os avisos não tapam mais o botão Cancelar. Com o celular deitado, o Cancelar cabe na tela.
+- Enter nos campos de minutos, horário e PIN aciona o botão ao lado, e o foco do teclado não se perde depois de uma ação.
+- Se o PIN mudar com o painel aberto no PC, ele se atualiza sozinho.
+- O aviso de agendamento que sumiu diz que ele pode ter sido cancelado em outro aparelho.
+
 ## 2.2.0
 
 Primeira versão com executável: baixe o `shutlite-2.2.0.exe` e dê dois cliques, sem instalar o Python.

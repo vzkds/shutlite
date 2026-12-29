@@ -1898,7 +1898,7 @@ class OrderlyStopTests(_SilentBase):
             info = st.stop()
         self.assertEqual(self.run.calls, [("restart", 500)])
         self.assertEqual(info, {"ok": True, "action": "restart", "at": self.hhmm(at)})
-        self.assertIn(f"Há um desligamento às {self.hhmm(at)}; entreguei ao Windows "
+        self.assertIn(f"Há um reinício às {self.hhmm(at)}; entreguei ao Windows "
                       "(o aviso dele vai aparecer).", "\n".join(cm.output))
         self.assertIs(self.saved()["handoff"], True)
         snap = st.snapshot()
@@ -1990,7 +1990,7 @@ class OrderlyStopTests(_SilentBase):
         out = buf.getvalue()
         self.assertEqual(code, 0)
         self.assertIn("shutlite parado.", out)
-        self.assertRegex(out, r"Há um desligamento às \d\d:\d\d; entreguei ao Windows "
+        self.assertRegex(out, r"Há um reinício às \d\d:\d\d; entreguei ao Windows "
                               r"\(o aviso dele vai aparecer\)\.")
         self.assertEqual(run.calls, [("restart", 600)])
 
@@ -2194,18 +2194,15 @@ class JsonSizeLimitTests(_SilentBase):
         with self.assertLogs("shutlite", "WARNING"):
             self.assertEqual(server._read_json(p), {})  # lê só 64 KB + 1, sem MemoryError
 
-    def test_config_over_64kb_is_ignored(self):
-        (self.dir / "config.json").write_text(
-            json.dumps({"port": 4444, "pin": "654321", "pad": "x" * 1_000_000}), encoding="utf-8")
-        args = SimpleNamespace(data_dir=str(self.dir), port=None, pin=None, bind=None, allow_public=False,
-                               allow_host=None, dry_run=False, windows_timer=False)
-        with mock.patch.dict(os.environ, {}, clear=False), self.assertLogs("shutlite", "WARNING") as cm:
+    def test_config_over_64kb_is_refused_and_kept(self):
+        raw = json.dumps({"port": 4444, "pin": "654321", "pad": "x" * 1_000_000})
+        (self.dir / "config.json").write_text(raw, encoding="utf-8")
+        with mock.patch.dict(os.environ, {}, clear=False), self.assertLogs("shutlite", "WARNING"):
             os.environ.pop("PORT", None)
             os.environ.pop("PIN", None)
-            cfg = server.Config.load(args)
-        self.assertEqual(cfg.port, server.DEFAULT_PORT)  # o 4444 do arquivo grande não vale
-        self.assertNotEqual(cfg.pin, "654321")
-        self.assertTrue(any("config.json" in line for line in cm.output), cm.output)
+            with self.assertRaisesRegex(ValueError, "64 KB"):
+                server.Config.load(server.parse_args(["--data-dir", str(self.dir)]))
+        self.assertEqual((self.dir / "config.json").read_text(encoding="utf-8"), raw)
 
 
 # ------------------------------------------------------------------ revalidação final (rodada 4)
