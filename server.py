@@ -49,7 +49,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, NoReturn
 
-__version__ = "2.2.0"
+__version__ = "2.2.1"
 
 LOG = logging.getLogger("shutlite")
 
@@ -75,6 +75,7 @@ CANCEL_ABORT_BELOW = 90  # s: cancelar contagem local com menos que isso restand
 MAX_BODY = 64 * 1024
 MAX_SUBS = 32  # páginas abertas ao mesmo tempo no /api/events
 ACTIONS = ("shutdown", "restart")
+NOUNS = {"shutdown": "desligamento", "restart": "reinício"}  # para as mensagens
 
 Runner = Callable[[str, int], bool]
 
@@ -114,6 +115,34 @@ def _read_json(path: Path) -> dict:
     return obj if isinstance(obj, dict) else {}
 
 
+def _read_config(path: Path) -> dict:
+    """config.json é escrito à mão: se existe mas não dá para ler, avisa em vez de tratar como vazio
+    (a primeira execução gravaria um PIN novo por cima do arquivo e perderia o que a pessoa escreveu)."""
+    saved = _read_json(path)
+    if saved:
+        return saved
+    try:
+        with open(path, "rb") as f:
+            text = f.read(MAX_JSON_FILE + 1).decode("utf-8-sig", "replace").strip()
+    except FileNotFoundError:
+        return {}
+    except OSError as exc:
+        raise ValueError(f"não consegui ler {path}: {exc.strerror or exc}") from None
+    if not text or (text[0] == "{" and not text[1:-1].strip() and text[-1] == "}"):
+        return {}  # vazio ou {}: é como não ter config
+    where = ""
+    if len(text) > MAX_JSON_FILE:
+        raise ValueError(f"{path} passa de {MAX_JSON_FILE // 1024} KB; não parece um config.json. "
+                         "Corrija o arquivo, ou apague-o para gerar um PIN novo.")
+    try:
+        json.loads(text)
+    except json.JSONDecodeError as exc:
+        where = f" (linha {exc.lineno}, coluna {exc.colno})"
+    except (ValueError, RecursionError):
+        pass
+    raise ValueError(f"{path} não é um JSON válido{where}. Corrija o arquivo, ou apague-o para gerar um PIN novo.")
+
+
 def _parse_port(raw: object) -> int:
     """Porta de 1 a 65535 vinda da CLI, do ambiente ou do config.json (que pode ter qualquer lixo:
     1e400 vira inf, true, 80.5, listas...). Qualquer coisa fora disso é ValueError com mensagem clara."""
@@ -145,19 +174,26 @@ class Config:
     def load(cls, args: argparse.Namespace) -> "Config":
         data_dir = Path(args.data_dir) if args.data_dir else default_data_dir()
         cfg_file = data_dir / "config.json"
-        saved = _read_json(cfg_file)
+        saved = _read_config(cfg_file)
 
-        port = _parse_port(args.port or os.getenv("PORT") or saved.get("port") or DEFAULT_PORT)
+        port = _parse_port(args.port if args.port is not None  # --port 0 é erro, não "use o padrão"
+                           else os.getenv("PORT") or saved.get("port") or DEFAULT_PORT)
 
         pin = args.pin or os.getenv("PIN") or saved.get("pin")
         if not pin:  # primeira execução: PIN aleatório, nunca um padrão fixo
             pin = f"{secrets.randbelow(10 ** 6):06d}"
-            _write_json(cfg_file, {**saved, "pin": pin})
+            try:
+                _write_json(cfg_file, {**saved, "pin": pin})
+            except OSError as exc:
+                raise ValueError(f"não consegui gravar o PIN em {cfg_file}: {exc.strerror or exc}. "
+                                 "Use --data-dir com uma pasta em que dê para gravar.") from None
+        if not isinstance(pin, str) and _is_number(pin):
+            raise ValueError(f'o PIN em {cfg_file} precisa estar entre aspas, por exemplo "pin": "123456".')
         if not isinstance(pin, str) or len(pin) < MIN_PIN_LEN:
-            origin = ("a opção --pin" if args.pin else "a variável de ambiente PIN" if os.getenv("PIN")
-                      else f'o campo "pin" de {cfg_file}')
+            origin = ("da opção --pin" if args.pin else "da variável de ambiente PIN" if os.getenv("PIN")
+                      else f'do campo "pin" de {cfg_file}')
             raise ValueError(
-                f"o PIN (vindo de {origin}) precisa ter ao menos {MIN_PIN_LEN} caracteres. "
+                f"o PIN (vindo {origin}) precisa ter ao menos {MIN_PIN_LEN} caracteres. "
                 f'Para trocar: edite "pin" em {cfg_file} ou rode com --pin e {MIN_PIN_LEN}+ caracteres.')
 
         return cls(
@@ -281,6 +317,7 @@ class ShutdownState:
         self._handoff = False  # True: o shutdown.exe já tem o timer (Windows é o dono)
         self._rev = 0  # revisão: só aumenta enquanto o servidor vive
         self._handoff_failed_at: float | None = None  # `at` cuja entrega já falhou (loga uma vez só)
+        self._stop_failed: tuple[float, dict] | None = None  # (`at`, resposta) de uma entrega que falhou na parada
         self._waiting = 0  # cancelar/adiar esperando o _op: o tick não encadeia comandos na frente deles
         self._thread: threading.Thread | None = None
         self._stop_evt = threading.Event()
@@ -494,12 +531,12 @@ class ShutdownState:
                 return None  # cancelado enquanto esperávamos
             when = time.strftime("%H:%M", time.localtime(at))
             if handoff:  # o comando em andamento era a entrega, e ela já deu certo
-                LOG.warning("Há um desligamento às %s; já foi entregue ao Windows (o aviso dele vai "
-                            "aparecer).", when)
+                LOG.warning("Há um %s às %s; já foi entregue ao Windows (o aviso dele vai "
+                            "aparecer).", NOUNS[action], when)
                 return {"ok": True, "action": action, "at": when}
-            LOG.error("Há um desligamento às %s, mas um comando ao Windows ainda estava em andamento e não "
+            LOG.error("Há um %s às %s, mas um comando ao Windows ainda estava em andamento e não "
                       "consegui confirmar a entrega. Ele PODE acontecer; para garantir que não aconteça, "
-                      "rode: shutdown /a", when)
+                      "rode: shutdown /a", NOUNS[action], when)
             return {"ok": False, "reason": "busy", "action": action, "at": when}
         info: dict | None = None
         try:
@@ -509,24 +546,30 @@ class ShutdownState:
                 return None  # cancelado enquanto esperávamos
             when = time.strftime("%H:%M", time.localtime(at))
             if handoff:  # o tick entregou enquanto esperávamos: quem parou precisa saber que vai acontecer
-                LOG.warning("Há um desligamento às %s; já foi entregue ao Windows (o aviso dele vai "
-                            "aparecer).", when)
+                LOG.warning("Há um %s às %s; já foi entregue ao Windows (o aviso dele vai "
+                            "aparecer).", NOUNS[action], when)
                 return {"ok": True, "action": action, "at": when}
+            if self._stop_failed is not None and self._stop_failed[0] == at:
+                # quem parou já ouviu que NÃO vai acontecer: a 2ª passada (server_close) não pode desmentir
+                return self._stop_failed[1]
             wall_left, mono_left, jumped = self._left(at, mono)
             if jumped:  # relógio mudou ou PC suspenso: o prazo não é confiável; não arrisca desligar errado
-                LOG.error("há um desligamento às %s, mas o relógio do sistema mudou; NÃO entreguei ao "
-                          "Windows e ele NÃO vai acontecer", when)
+                LOG.error("há um %s às %s, mas o relógio do sistema mudou; NÃO entreguei ao "
+                          "Windows e ele NÃO vai acontecer", NOUNS[action], when)
                 return {"ok": False, "reason": "clock", "action": action, "at": when}
             if mono_left <= 0 or wall_left <= 0:
                 return None  # já venceu: nada a entregar (nunca desligar atrasado)
             if self._runner(action, max(1, math.ceil(mono_left))):
                 self._finish_handoff(at)
-                LOG.warning("Há um desligamento às %s; entreguei ao Windows (o aviso dele vai aparecer).", when)
+                LOG.warning("Há um %s às %s; entreguei ao Windows (o aviso dele vai aparecer).",
+                            NOUNS[action], when)
                 info = {"ok": True, "action": action, "at": when}
             else:
-                LOG.error("Há um desligamento às %s, mas NÃO consegui entregá-lo ao Windows; sem o shutlite "
-                          "rodando ele NÃO vai acontecer.", when)
-                return {"ok": False, "reason": "runner", "action": action, "at": when}
+                LOG.error("Há um %s às %s, mas NÃO consegui entregá-lo ao Windows; sem o shutlite "
+                          "rodando ele NÃO vai acontecer.", NOUNS[action], when)
+                failed = {"ok": False, "reason": "runner", "action": action, "at": when}
+                self._stop_failed = (at, failed)
+                return failed
         finally:
             self._op.release()
         if info is not None and self.on_change is not None:
@@ -536,11 +579,15 @@ class ShutdownState:
                 LOG.exception("falha ao avisar as páginas")
         return info
 
+    def stop_ticking(self) -> None:
+        """Nenhum tick novo começa daqui em diante (um que já esteja no meio termina)."""
+        self._stop_evt.set()
+
     def stop(self, deliver: bool = True) -> dict | None:
         """Parada ordenada do timer (idempotente). Com `deliver` (padrão), antes de parar entrega ao
         Windows a contagem local pendente (hand_off_pending) e devolve o resultado. Não fica preso a um
         comando do Windows travado: espera o _op até STOP_WAIT_SECONDS e a thread até 3 s."""
-        self._stop_evt.set()  # nenhum tick novo começa daqui em diante
+        self.stop_ticking()
         info = self.hand_off_pending() if deliver else None
         t = self._thread
         if t is not None and t is not threading.current_thread():
@@ -694,7 +741,7 @@ def seconds_until(hh: int, mm: int, now: float | None = None) -> int:
     target = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, hh, mm, 0, 0, 0, -1))
     if target <= now:  # amanhã; mktime normaliza o dia e respeita horário de verão
         target = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday + 1, hh, mm, 0, 0, 0, -1))
-    return int(target - now)
+    return math.ceil(target - now)  # para cima: "23:30" nunca vira 23:29:59 (nem aparece como 23:29)
 
 
 # ---------------------------------------------------------------- PIN
@@ -897,9 +944,16 @@ def get_ipv6(allow_public: bool = False) -> list[str]:
 
 
 def list_urls(cfg: Config, port: int) -> list[str]:
+    """Endereços em que o painel responde de verdade (o 1º é o deste PC). Com --bind em um endereço
+    só, é só ele: anunciar os outros daria um QR code que não abre."""
+    if cfg.bind and cfg.bind not in ("0.0.0.0", "::"):
+        if is_loopback(cfg.bind) or cfg.bind.lower() == "localhost":
+            return [f"http://{'[::1]' if ':' in cfg.bind else 'localhost'}:{port}"]
+        return [f"http://{f'[{cfg.bind}]' if ':' in cfg.bind else cfg.bind}:{port}"]
     urls = [f"http://localhost:{port}"]
     urls += [f"http://{ip}:{port}" for ip in get_ipv4()]
-    urls += [f"http://[{ip}]:{port}" for ip in get_ipv6(cfg.allow_public)]
+    if cfg.bind != "0.0.0.0":
+        urls += [f"http://[{ip}]:{port}" for ip in get_ipv6(cfg.allow_public)]
     return urls
 
 
@@ -973,7 +1027,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return {}
         try:
             obj = json.loads(self.rfile.read(n))
-        except ValueError:
+        except (ValueError, RecursionError):  # RecursionError: JSON aninhado fundo demais
             return {}
         return obj if isinstance(obj, dict) else {}
 
@@ -1106,7 +1160,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         pin = body.get("pin")
         if not isinstance(pin, str) or not hmac.compare_digest(
-                pin.encode("utf-8"), self._cfg.pin.encode("utf-8")):
+                pin.encode("utf-8", "surrogatepass"), self._cfg.pin.encode("utf-8", "surrogatepass")):
             guard.fail(ip)
             self._json({"error": "PIN inválido. Confira o PIN e tente de novo."}, 401)
             return
@@ -1137,6 +1191,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self._json({"error": "Só o próprio PC pode parar o servidor."}, 403)
                 return
             # parada ordenada: um desligamento só local seria cancelado em silêncio; entrega ao Windows antes
+            self._state.stop_ticking()  # nada de nova tentativa depois da resposta que vamos dar
             handoff = self._state.hand_off_pending()  # ≤ ~STOP_WAIT_SECONDS + SHUTDOWN_TIMEOUT
             self._json({"ok": True, **({"handoff": handoff} if handoff else {})})
             threading.Thread(target=self.server.shutdown, daemon=True).start()
@@ -1188,7 +1243,10 @@ def build_server(cfg: Config, runner: Runner | None = None) -> DualStackServer:
     srv.pin_guard = PinGuard()
     srv.subs = set()
     srv.subs_lock = threading.Lock()
-    srv.state = ShutdownState(runner, cfg.data_dir / "state.json", native_timer=cfg.windows_timer,
+    # simulação tem estado próprio: senão um agendamento de teste seria retomado (e executado) pelo
+    # servidor de verdade, e a simulação "consumiria" um agendamento real
+    store = cfg.data_dir / ("state-simulacao.json" if cfg.dry_run else "state.json")
+    srv.state = ShutdownState(runner, store, native_timer=cfg.windows_timer,
                               on_change=lambda snap: _broadcast(srv, snap))  # handoff/descarte avisam o painel
     srv.state.start()  # timer local; parado em server_close()
     return srv
@@ -1291,32 +1349,39 @@ def stop_running(cfg: Config) -> int:
         handoff = None
     if isinstance(handoff, dict):
         at = _printable(str(handoff["at"]), 20) if handoff.get("at") else ""
+        noun = NOUNS["restart" if handoff.get("action") == "restart" else "shutdown"]
         if handoff.get("ok"):
-            print(f"Há um desligamento às {at}; entreguei ao Windows (o aviso dele vai aparecer).")
+            print(f"Há um {noun} às {at}; entreguei ao Windows (o aviso dele vai aparecer).")
         elif handoff.get("reason") == "busy":  # não dá para saber: nunca afirmar que não vai acontecer
-            print("ATENÇÃO: há um desligamento agendado" + (f" às {at}" if at else "")
+            print(f"ATENÇÃO: há um {noun} agendado" + (f" às {at}" if at else "")
                   + " e um comando ao Windows ainda estava em andamento; não consegui confirmar a entrega."
                   " Ele PODE acontecer. Para garantir que não aconteça, rode: shutdown /a")
         else:
-            print("ATENÇÃO: havia um desligamento agendado" + (f" às {at}" if at else "")
+            print(f"ATENÇÃO: havia um {noun} agendado" + (f" às {at}" if at else "")
                   + ", mas NÃO consegui entregá-lo ao Windows; sem o shutlite rodando ele NÃO vai acontecer.")
     return 0
+
+
+def _probe(cfg: Config) -> str:
+    """Quem responde na porta da config: "shutlite", "other" (outro programa) ou "" (ninguém)."""
+    try:
+        with _local_opener().open(_self_url(cfg, "/api/status"), timeout=3) as res:
+            data = json.loads(res.read(65536))
+    except (urllib.error.HTTPError, http.client.HTTPException, ValueError, RecursionError):
+        return "other"  # respondeu, mas não é a nossa API (erro HTTP, não-HTTP ou não-JSON, ex. HTML)
+    except (urllib.error.URLError, OSError):
+        return ""
+    return "shutlite" if isinstance(data, dict) and "scheduled" in data else "other"
 
 
 def check_running(cfg: Config) -> int:
     """--check: 0 se um shutlite responde na porta da config, 1 se não."""
     log = cfg.data_dir / "shutlite.log"
-    try:
-        with _local_opener().open(_self_url(cfg, "/api/status"), timeout=3) as res:
-            data = json.loads(res.read(65536))
-    except (urllib.error.HTTPError, ValueError):  # respondeu, mas não é a nossa API (erro HTTP ou não-JSON, ex. HTML)
-        print(f"Outro programa está usando a porta {cfg.port}; não parece o shutlite. "
-              f"Veja também: {log}")
-        return 1
-    except (urllib.error.URLError, OSError):
+    who = _probe(cfg)
+    if not who:
         print(f"shutlite não respondeu na porta {cfg.port}. Veja o motivo em: {log}")
         return 1
-    if not isinstance(data, dict) or "scheduled" not in data:
+    if who == "other":
         print(f"Outro programa está usando a porta {cfg.port}; não parece o shutlite. "
               f"Veja também: {log}")
         return 1
@@ -1353,13 +1418,46 @@ def set_autostart(enable: bool) -> int:
         print("Início automático só existe no Windows.")
         return 1
     link = Path(appdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup" / "shutlite.cmd"
-    if not enable:
-        link.unlink(missing_ok=True)
-        print("Início automático desligado.")
-        return 0
-    link.write_text(autostart_script(), encoding="utf-8")
+    try:
+        if not enable:
+            link.unlink(missing_ok=True)
+            print("Início automático desligado.")
+            return 0
+        link.parent.mkdir(parents=True, exist_ok=True)
+        link.write_bytes(autostart_script().encode("utf-8"))  # bytes: em modo texto o \r\n viraria \r\r\n
+    except OSError as exc:  # pasta protegida, antivírus...
+        print(f"Não consegui alterar o início automático em {link}: {exc.strerror or exc}")
+        return 1
     print(f"Início automático ligado: {link}")
     return 0
+
+
+CTRL_CLOSE_EVENT = 2
+_close_handler = None  # referência viva: o Windows guarda só o ponteiro
+
+
+def deliver_on_window_close(srv: DualStackServer) -> None:
+    """Fechar a janela no X mata o processo sem passar pelo `finally` do main, e a contagem local se
+    perderia em silêncio. O Windows avisa antes e dá ~5 s: tempo de entregar a ele o que falta."""
+    global _close_handler
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+
+        def on_event(event: int) -> bool:
+            if event != CTRL_CLOSE_EVENT:
+                return False  # Ctrl+C segue o caminho normal; logoff/desligar não precisam de entrega
+            try:
+                srv.state.stop()
+            except Exception:
+                LOG.exception("falha ao entregar o agendamento ao fechar a janela")
+            return False  # segue o padrão do Windows: encerra
+
+        _close_handler = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_uint)(on_event)
+        ctypes.windll.kernel32.SetConsoleCtrlHandler(_close_handler, True)
+    except (AttributeError, OSError):
+        LOG.debug("sem aviso de fechamento da janela", exc_info=True)
 
 
 def setup_logging(cfg: Config, debug: bool) -> None:
@@ -1411,13 +1509,19 @@ def main(argv: list[str] | None = None) -> int:
     try:
         srv = build_server(cfg)
     except OSError as exc:
+        want_panel = should_open_browser(args, sys.argv[1:] if argv is None else argv)
+        if want_panel and _probe(cfg) == "shutlite":  # 2º duplo clique: a pessoa só quer ver o painel
+            LOG.info("o shutlite já está rodando na porta %s; abrindo o painel", cfg.port)
+            webbrowser.open(list_urls(cfg, cfg.port)[0])
+            return 0
         LOG.error("não deu para abrir a porta %s (o shutlite já está rodando?): %s", cfg.port, exc)
         return 1
+    deliver_on_window_close(srv)
     print_info(cfg, show_pin=False)
     print("Feche esta janela ou aperte Ctrl+C para parar." if FROZEN else "Ctrl+C para parar.")
     LOG.info("rodando na porta %s", cfg.port)
     if should_open_browser(args, sys.argv[1:] if argv is None else argv):
-        webbrowser.open(f"http://localhost:{srv.server_address[1]}")
+        webbrowser.open(list_urls(cfg, srv.server_address[1])[0])
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

@@ -252,9 +252,24 @@ try {
   @media (max-width:360px){
     .logo{block-size:22px}
     .cell.brand{padding-inline:12px}
+    .cell.status{padding-inline:8px}     /* a pílula nunca invade o botão de tema */
+    .cell.status .dot{display:none}
+    .pill{letter-spacing:.04em;padding-inline:8px}
     .qrbox{flex-direction:column;align-items:flex-start}
     .qrmeta{flex:none}
     .qrmeta span{white-space:normal;overflow-wrap:anywhere}
+  }
+
+  /* celular deitado / janela baixa: anel ao lado do texto, para o Cancelar caber sem rolar */
+  @media (min-width:600px) and (max-height:599px){
+    :root{--hero-h:max(260px,calc(100vh - var(--bar-h)))}
+    .hero{display:grid;grid-template-columns:auto minmax(0,360px);grid-template-rows:1fr auto auto 1fr;
+      justify-content:center;align-content:center;justify-items:start;text-align:start;gap:6px 28px;padding:12px 16px}
+    .hero .ring{grid-column:1;grid-row:1 / -1;align-self:center;inline-size:clamp(200px,68vh,320px)}
+    .hero h2{grid-column:2;grid-row:1;align-self:end;text-align:start}
+    #actionLabel{grid-column:2;grid-row:2}
+    .mode-note{grid-column:2;grid-row:3}
+    .hero-actions{grid-column:2;grid-row:4;align-self:start}
   }
 
   /* ============ desktop: tela inteira, sem scroll de página ============ */
@@ -293,6 +308,7 @@ try {
     #actionLabel{font-size:clamp(15px,2vh,19px)}
     #qr{--qr:clamp(104px,15vh,150px)}
     .hero-actions{inline-size:min(380px,100%)}
+    #toast{inset-block-start:calc(var(--bar-h) + 12px);inset-block-end:auto}  /* embaixo ele tapava o Cancelar */
     footer{border-block-start:1px solid var(--line);padding:8px 16px;font-size:10.5px;line-height:1.4}
     footer br{display:none}
     .seg{margin-block-end:clamp(10px,2vh,18px)}
@@ -463,8 +479,10 @@ try {
                 <span id="qrNote">carregando…</span>
               </div>
               <div class="qrmeta">
-                <strong>Aponte a câmera do celular</strong>
-                O código já leva o PIN: abre pronto para usar.
+                <div id="qrHow">
+                  <strong>Aponte a câmera do celular</strong>
+                  O código já leva o PIN: abre pronto para usar.
+                </div>
                 <span id="qrurl">—</span>
               </div>
             </div>
@@ -525,7 +543,7 @@ const $ = (id) => document.getElementById(id);
 const CIRC = 552.9, MAX_S = 86400, PIN_MIN = 6, PIN_KEY = "shutlite-pin", THEME_KEY = "shutlite-theme";
 const WORDS = {
   shutdown: {verb: "Desliga", noun: "Desligamento", pill: "Agendado", cap: "DESLIGA EM"},
-  restart:  {verb: "Reinicia", noun: "Reinício", pill: "Reinício agendado", cap: "REINICIA EM"},
+  restart:  {verb: "Reinicia", noun: "Reinício", pill: "Vai reiniciar", cap: "REINICIA EM"},
 };
 
 // localStorage pode estar bloqueado (aba anônima): o painel segue funcionando
@@ -573,23 +591,31 @@ const HANDOFF_S = 60;  // espelha HANDOFF_SECONDS do servidor: até 60 s o Windo
 
 // requisição em andamento: trava chips e botões para evitar toque repetido
 const LOCKABLE = ".chip,#btnCustom,#btnAt,#btnNow,#btnRestart,#btnExtend,#btnCancel,#btnCancelAll";
+let focusBack = null;
 function setBusy(v){
+  if (v) focusBack = document.activeElement;  // desabilitar o botão tocado derruba o foco do teclado
   busy = v;
   document.querySelectorAll(LOCKABLE).forEach((b) => { b.disabled = v; });
   if (!v && scheduled) $("btnExtend").disabled = extendBlocked();
+  if (!v && focusBack && focusBack.offsetParent && document.activeElement === document.body)
+    focusBack.focus({preventScroll: true});
 }
 function extendBlocked(){ return Math.round((deadline - Date.now()) / 1000) + 600 > MAX_S; }
 
 // pareamento: o QR do PC abre .../#pin=XXXXXX; o fragmento nunca vai ao servidor
-let justPaired = false;
-{
-  const m = location.hash.match(/^#pin=([^&]+)/);
-  if (m){
-    setPin(decodeURIComponent(m[1]));
-    history.replaceState(null, "", location.pathname);
-    justPaired = true;
-  }
+function pairFromHash(){
+  const m = location.hash.match(/^#pin=([^&]*)/);
+  if (!m) return false;
+  history.replaceState(null, "", location.pathname);
+  let v = "";
+  try { v = decodeURIComponent(m[1]); } catch(e){}  // link malformado não pode derrubar a página
+  if (isLocal || v.length < PIN_MIN) return false;
+  setPin(v);
+  return true;
 }
+let justPaired = pairFromHash();
+// QR lido com o painel já aberto na mesma aba: só o fragmento muda, a página não recarrega
+window.addEventListener("hashchange", () => { if (pairFromHash()) toast("Celular pareado. Já pode usar."); });
 
 function setPin(v){
   pin = v;
@@ -646,18 +672,31 @@ $("pinIn").addEventListener("input", () => { $("pinErr").hidden = true; });
 async function ensurePin(){ return pin ? true : askPin(); }
 
 // ---------------------------------------------------------------- API
+// sem limite, um fetch com o Wi-Fi caído fica pendurado por minutos e o painel não percebe a queda
+const STATUS_TIMEOUT = 4000, ACTION_TIMEOUT = 45000;  // ação: o shutdown.exe pode levar vários segundos por tentativa
+async function request(path, opts, ms){
+  const ctl = new AbortController(), t = setTimeout(() => ctl.abort(), ms);
+  try {
+    const r = await fetch(path, {...opts, signal: ctl.signal});
+    let data = null;
+    try { data = await r.json(); } catch(e){ if (ctl.signal.aborted) throw e; }
+    return {ok: r.ok && data !== null, status: r.status, data};
+  } finally { clearTimeout(t); }
+}
 async function api(path, body = {}){
   body.pin = pin;
   let r;
   try {
-    r = await fetch(path, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
+    r = await request(path, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)}, ACTION_TIMEOUT);
   } catch(e){ setOnline(false); toast("Sem conexão com o PC. Confira o Wi-Fi.", true); return null; }
-  if (r.ok) return r.json();
-  let msg = "Não foi possível concluir. Tente de novo.";
-  try { msg = (await r.json()).error || msg; } catch(e){}
+  if (r.ok) return r.data;
+  let msg = (r.data && r.data.error) || "Não foi possível concluir. Tente de novo.";
   if (r.status === 401){
-    if (!isLocal) setPin("");  // esquece o PIN errado: a próxima ação pede de novo
-    msg = "PIN incorreto. Toque de novo para digitar o PIN certo.";
+    if (isLocal){ await boot(); msg = "O PIN mudou e já foi atualizado aqui. Tente de novo."; }
+    else {
+      setPin("");  // esquece o PIN errado: a próxima ação pede de novo
+      msg = "PIN incorreto. Toque de novo para digitar o PIN certo.";
+    }
   }
   toast(msg, true);
   return null;
@@ -728,7 +767,11 @@ function paintMode(){
 }
 function setOnline(v){
   if (!v) resync = true;  // servidor pode ter reiniciado (rev volta a 0): o próximo frame vale
-  if (online !== v){ online = v; paintPill(); }
+  if (online !== v){
+    const back = v && online === false;
+    online = v; paintPill();
+    if (back) boot();  // o servidor pode ter voltado com outro PIN ou endereço
+  }
 }
 
 function showScheduled(action, note){
@@ -777,24 +820,32 @@ function paint(st){
     // sumiu sozinho com tempo de sobra, sem ação deste aparelho: foi descartado (falha na entrega,
     // PC suspenso, servidor parado) ou cancelado em outro aparelho (não dá para distinguir)
     if (scheduled && hadLeft > 5 && !busy && !pendingNote && Date.now() - ownActionAt > 3000)
-      toast("O agendamento foi descartado antes do horário. Veja o log do shutlite.", true);
+      toast("O agendamento saiu antes do horário: foi cancelado em outro aparelho ou descartado (veja o log do shutlite).", true);
     showIdle();
   }
 }
 
-async function tick(){
+// durante uma ação, a consulta de rotina pode trazer o estado de antes dela: só `force` pinta
+async function tick(force){
   try {
-    const r = await fetch("/api/status", {cache: "no-store"});
+    const r = await request("/api/status", {cache: "no-store"}, STATUS_TIMEOUT);
     if (!r.ok) throw new Error(String(r.status));
     setOnline(true);
-    paint(await r.json());
+    if (!busy || force) paint(r.data);
   } catch(e){ setOnline(false); }
 }
+let polling = false;
+async function poll(){  // uma consulta por vez: rede lenta não empilha pedidos
+  if (polling) return;
+  polling = true;
+  try { await tick(); } finally { polling = false; }
+}
+document.addEventListener("visibilitychange", () => { if (!document.hidden) poll(); });  // celular desbloqueado
 
 // ---------------------------------------------------------------- ações
 // done(st, prev): prev descreve o agendamento substituído (ou null)
 async function schedule(seconds, action, path, body, done){
-  if (busy || !await ensurePin()) return;
+  if (busy || !await ensurePin() || busy) return;
   const prev = scheduled && deadline ? {action: curAction, total, deadline, mode: srvMode} : null;
   setBusy(true); ownActionAt = Date.now();
   try {
@@ -804,7 +855,7 @@ async function schedule(seconds, action, path, body, done){
     else {  // falhou: volta ao que estava na tela e confirma com o servidor
       if (prev){ total = prev.total; deadline = prev.deadline; srvMode = prev.mode; showScheduled(prev.action); }
       else showIdle();
-      await tick();
+      await tick(true);
     }
   } finally { ownActionAt = Date.now(); setBusy(false); }
 }
@@ -835,7 +886,7 @@ document.querySelectorAll(".chip").forEach((c) => c.addEventListener("click", ()
 }));
 
 function readMins(){
-  const v = parseInt($("mins").value, 10);
+  const v = Math.floor(Number($("mins").value));  // Number: "1e3" é 1000, não 1
   return v >= 1 && v <= 1440 ? v : 0;
 }
 function syncCustom(){
@@ -854,9 +905,11 @@ $("btnCustom").addEventListener("click", () => {
   scheduleIn(v * 60);
 });
 
-$("at").addEventListener("input", (e) => {
-  $("btnAt").textContent = e.target.value ? `Agendar às ${e.target.value}` : "Agendar";
-});
+function syncAt(){
+  const v = $("at").value;
+  $("btnAt").textContent = v ? `Agendar às ${v}` : "Agendar";
+}
+$("at").addEventListener("input", syncAt);
 $("btnAt").addEventListener("click", () => {
   const v = $("at").value;
   if (!v || !v.includes(":")){ toast("Escolha o horário. Ex.: 23:30.", true); $("at").focus(); return; }
@@ -886,7 +939,7 @@ $("btnExtend").addEventListener("click", () => {
 // Cancelar (herói) e "Cancelar tudo" (card Agora, sempre visível) usam o mesmo fluxo.
 // Ocioso na tela não garante ocioso no Windows (o servidor pode pedir "Use Cancelar tudo para garantir").
 async function cancelAll(){
-  if (busy || !await ensurePin()) return;
+  if (busy || !await ensurePin() || busy) return;
   const was = scheduled;
   setBusy(true); ownActionAt = Date.now();
   pendingNote = "Cancelando…";  // só vira "Ocioso" depois que o servidor confirmar
@@ -895,11 +948,15 @@ async function cancelAll(){
     const st = await api("/api/cancel");
     pendingNote = "";
     if (st){ paint(st); toast(was ? "Cancelado. O PC continua ligado." : "Nada estava agendado. O PC continua ligado."); }
-    else { if (scheduled) showScheduled(curAction); else showIdle(); await tick(); }  // falhou: volta ao estado real
+    else { if (scheduled) showScheduled(curAction); else showIdle(); await tick(true); }  // falhou: volta ao estado real
   } finally { pendingNote = ""; ownActionAt = Date.now(); setBusy(false); }
 }
 $("btnCancel").addEventListener("click", cancelAll);
 $("btnCancelAll").addEventListener("click", cancelAll);
+
+// Enter (ou "Ir" no teclado do celular) no campo = botão ao lado
+for (const [field, btn] of [["mins", "btnCustom"], ["at", "btnAt"], ["pin", "btnPin"]])
+  $(field).addEventListener("keydown", (e) => { if (e.key === "Enter"){ e.preventDefault(); $(btn).click(); } });
 
 // ---------------------------------------------------------------- acesso
 $("btnPin").addEventListener("click", () => {
@@ -914,28 +971,39 @@ $("btnReveal").addEventListener("click", (e) => {
   $("pinShow").textContent = show ? pin : "•".repeat(pin.length || 6);
 });
 
+// roda ao abrir e de novo quando a conexão volta ou o PIN muda
 async function boot(){
   let info = null;
   try {
-    const r = await fetch("/api/info", {cache: "no-store"});
-    if (r.ok) info = await r.json();
+    const r = await request("/api/info", {cache: "no-store"}, STATUS_TIMEOUT);
+    if (r.ok) info = r.data;
   } catch(e){}
+  if (!info && isLocal) return;  // falha passageira: mantém o que já está na tela
   if (info && info.dry_run){ $("sub").textContent = "modo simulação · nada desliga de verdade"; $("sub").classList.add("sim"); }
   if (info && info.version){ $("ver").textContent = "v" + info.version; $("ver").hidden = false; }
   isLocal = !!(info && info.local && info.pin);
+  $("accessLocal").hidden = !isLocal;
+  $("accessRemote").hidden = isLocal;
   if (!isLocal){
-    $("accessRemote").hidden = false;
-    $("pin").value = pin;
+    if (document.activeElement !== $("pin")) $("pin").value = pin;  // não apaga o que está sendo digitado
     $("pinSaved").textContent = pin ? "PIN salvo neste aparelho." : "";
-    if (justPaired) toast("Celular pareado. Já pode usar.");
+    if (justPaired){ justPaired = false; toast("Celular pareado. Já pode usar."); }
     return;
   }
   pin = info.pin;  // no próprio PC o PIN vem do servidor, sem digitar
-  $("accessLocal").hidden = false;
+  $("btnReveal").textContent = "Mostrar";
   $("pinShow").textContent = "•".repeat(pin.length);
   const target = info.urls[1] || info.urls[0];  // [0] é localhost
   $("qrurl").textContent = target.replace(/^http:\/\//, "");
   const box = $("qrCode"), note = $("qrNote"), css = getComputedStyle(document.documentElement);
+  box.textContent = "";
+  const onlyHere = /^http:\/\/(localhost|\[::1\])[:/]/.test(target);  // sem rede ou com --bind local
+  $("qrHow").hidden = onlyHere;
+  if (onlyHere){
+    box.hidden = true; note.hidden = false;
+    note.textContent = "Só este PC abre o painel. Confira a rede ou a opção ‑‑bind.";
+    return;
+  }
   try {
     box.hidden = false;
     new QRCode(box, {text: `${target}/#pin=${encodeURIComponent(pin)}`, width: 280, height: 280,
@@ -953,7 +1021,7 @@ async function boot(){
 let poller = null;
 function setPoll(ms){
   if (poller) clearInterval(poller);
-  poller = setInterval(tick, ms);
+  poller = setInterval(poll, ms);
 }
 function connect(){
   setPoll(1000);
@@ -964,7 +1032,7 @@ function connect(){
   es.onmessage = (e) => { try { paint(JSON.parse(e.data)); } catch(err){} };
   es.onerror = () => { resync = true; setPoll(1000); };
 }
-syncCustom(); tick(); boot(); connect();
+syncCustom(); syncAt(); poll(); boot(); connect();
 </script>
 </body>
 </html>

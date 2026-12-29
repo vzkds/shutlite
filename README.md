@@ -28,6 +28,7 @@ Baixe o `shutlite-X.Y.Z.exe` da [última release](https://github.com/vzkds/shutl
 e dê dois cliques. Não precisa instalar nada; funciona no Windows 10 e 11.
 
 - Ele abre o painel no navegador e mostra os endereços numa janela. Fechar a janela para o shutlite.
+  Com ele já aberto, dois cliques de novo só abrem o painel.
 - O `.exe` não tem assinatura digital. Na primeira vez o Windows mostra "O Windows protegeu o
   computador": clique em **Mais informações** e depois em **Executar assim mesmo**.
 - Os comandos abaixo valem para o `.exe` trocando `python server.py` por `shutlite.exe`, por
@@ -35,7 +36,7 @@ e dê dois cliques. Não precisa instalar nada; funciona no Windows 10 e 11.
 - Para conferir o arquivo, compare o SHA-256 com o `SHA256SUMS.txt` da release:
 
 ```bash
-certutil -hashfile shutlite-2.2.0.exe SHA256
+certutil -hashfile shutlite-X.Y.Z.exe SHA256
 ```
 
 ## Rodar com Python
@@ -85,14 +86,15 @@ python server.py --autostart on
 | `--data-dir PASTA` | Onde ficam `config.json`, `state.json` e o log |
 | `--allow-public` | Aceita clientes fora da rede local, como uma VPN |
 | `--allow-host NOME` | Aceita mais um nome no cabeçalho `Host` |
-| `--dry-run` | Modo simulação: nunca chama o `shutdown.exe` |
+| `--dry-run` | Modo simulação: nunca chama o `shutdown.exe`. Os agendamentos ficam à parte, em `state-simulacao.json` |
 | `--windows-timer` | Volta ao timer do Windows desde o início, com o aviso dele (ver "Modo silencioso"). Também vale `"windows_timer": true` no `config.json` |
 | `--open` / `--no-open` | Abre (ou nunca abre) o painel no navegador ao iniciar. O `.exe` aberto com dois cliques abre sozinho |
 | `--debug` | Log detalhado |
 
 Os dados ficam em `%LOCALAPPDATA%\shutlite`. Para trocar o PIN ou a porta de
 forma permanente, edite o `config.json` dessa pasta. O PIN precisa ter 6 ou mais
-caracteres; com um PIN menor o servidor não inicia e diz como corrigir.
+caracteres, entre aspas; com um PIN menor ou um `config.json` com erro de digitação o
+servidor não inicia e diz como corrigir.
 
 ### Modo silencioso (padrão)
 
@@ -110,8 +112,8 @@ precisa estar aberto até o fim da contagem. Use `python server.py --autostart o
 para ele subir junto com o Windows. Se ele for fechado e aberto de novo antes do
 prazo, a contagem continua.
 
-Parar o shutlite de forma ordenada (`python server.py --stop`, Ctrl+C na janela
-dele, ou o botão de parar do painel) com um desligamento pendente **entrega o que
+Parar o shutlite de forma ordenada (`python server.py --stop`, Ctrl+C ou fechar a janela
+dele) com um desligamento pendente **entrega o que
 falta ao Windows** antes de fechar, e avisa: "Há um desligamento às HH:MM; entreguei
 ao Windows (o aviso dele vai aparecer)." Se a entrega falhar, o aviso diz que o
 desligamento **não** vai acontecer. Se outro comando ao Windows ainda estiver em

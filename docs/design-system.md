@@ -141,6 +141,8 @@ serve `/` e `/qrcode.min.js`, então as formas são copiadas inline):
 
 Mesma linguagem, coluna única com scroll natural: barra compacta (marca, pill, tema; a nota de
 simulação desce para uma 2ª linha), herói no topo (órbitas atrás), depois Agendar, Agora, Acesso e rodapé.
+Deitado (largura ≥ 600px e altura < 600px) o herói vira duas colunas, anel à esquerda e texto + botões à
+direita, para o Cancelar caber sem rolar.
 Alvos ≥44px, inputs 16px, `safe-area-inset-*`, `100dvh` com fallback `100vh`. A ordem do DOM é a ordem
 visual (herói primeiro) — foco por teclado e leitor de tela seguem a leitura.
 A 360px o QR vira coluna; linhas campo+botão usam `flex-wrap` (o botão desce, o rótulo nunca quebra).
@@ -166,7 +168,7 @@ O servidor guarda a contagem e só entrega ao Windows no último minuto (`HANDOF
 | `windows` + sem conexão | normal | nota de Windows | o Windows já tem o timer: contador mantido, só a pill mostra "Sem conexão" |
 | ocioso | `PARADO` | oculta | — |
 
-**Descartado**: se o estado passa de agendado para ocioso com mais de 5 s ainda no relógio local, e este aparelho não cancelou/agendou (não há `busy`, `pendingNote` nem ação própria nos últimos 3 s), mostra toast de erro (6 s): "O agendamento foi descartado antes do horário. Veja o log do shutlite." Cobre falha no último minuto, PC suspenso e reinício do servidor que perdeu o estado. Não dispara na contagem chegando a zero (≤ 5 s sobrando) nem no cancelar/agendar deste aparelho. **Limite conhecido**: cancelar em *outro* aparelho é indistinguível e mostra o mesmo toast.
+**Descartado**: se o estado passa de agendado para ocioso com mais de 5 s ainda no relógio local, e este aparelho não cancelou/agendou (não há `busy`, `pendingNote` nem ação própria nos últimos 3 s), mostra toast de erro (6 s): "O agendamento saiu antes do horário: foi cancelado em outro aparelho ou descartado (veja o log do shutlite)." Cobre falha no último minuto, PC suspenso e reinício do servidor que perdeu o estado. Não dispara na contagem chegando a zero (≤ 5 s sobrando) nem no cancelar/agendar deste aparelho. Cancelar em *outro* aparelho é indistinguível, por isso o texto cita as duas causas.
 
 Contraste (medido, ver tabela acima): `--secondary` sobre `--bg` 8,32 / 11,06; `--danger` sobre `--bg` 5,79 / 8,64; `--muted` (anel/relógio sem confirmação) 5,71 / 7,19.
 
@@ -183,10 +185,10 @@ Contraste (medido, ver tabela acima): `--secondary` sobre `--bg` 8,32 / 11,06; `
 - **Diálogo de PIN** (`#pinDlg`): abre ao tocar uma ação sem PIN salvo; foco em `#pinIn` (`type=password`, `inputmode=numeric`, placeholder "6 dígitos"), Esc/Voltar fecham sem salvar e devolvem o foco ao botão de origem. O erro de PIN curto aparece **dentro do diálogo** (`#pinErr`, `role=alert`, `--danger`), não em toast: o toast fica atrás do fundo escuro do modal e some. PIN errado no servidor (401) fecha o diálogo, esquece o PIN e mostra o toast "PIN incorreto…".
 - **Acesso remoto** (celular): campo de PIN + `Salvar` na mesma linha; `Salvar` tem largura do conteúdo (`.btn.fit`) e o campo ocupa o resto. QR no PC sempre em fundo branco com margem de 16px (zona de silêncio).
 - **QR**: `#qrCode` (`role="img"`) com o QR; o texto de reserva fica fora do `role="img"` (`#qrNote`). Cores lidas de `--qr-ink`/`--qr-bg`. Desenhado a 280px e exibido por CSS com `image-rendering:pixelated`.
-- **Toast**: visual `#toast` (`aria-hidden`) invertido (`--toast`) + anúncio em `#live`. Sucesso ~3,2s, erro ~6s e fala a correção. Mensagens de tempo "em 30 min" (segundos abaixo de 1 min); trocar um agendamento ativo cita o que foi substituído.
+- **Toast**: visual `#toast` (`aria-hidden`) invertido (`--toast`) + anúncio em `#live`. No desktop fica no topo, abaixo da barra (embaixo tapava o Cancelar); no mobile, embaixo. Sucesso ~3,2s, erro ~6s e fala a correção. Mensagens de tempo "em 30 min" (segundos abaixo de 1 min); trocar um agendamento ativo cita o que foi substituído.
 - **Requisição em andamento**: chips e botões de ação `disabled` até a resposta; Cancelar mostra "Cancelando…" e só vira ocioso após o servidor confirmar.
 - **Confirmação destrutiva**: `<dialog>` nativo, borda `--text`, botão repete a consequência ("Desligar"), foco inicial em "Voltar".
-- **Status**: `.pill` (mono) + `.dot` quadrado; agendado = azul sólido, ocioso = contorno + dot cinza, sem conexão = `--danger`.
+- **Status**: `.pill` (mono) + `.dot` quadrado (some a ≤360px); textos curtos ("Agendado", "Vai reiniciar"), porque a pílula divide a barra com o logo e o botão de tema a partir de 320px; agendado = azul sólido, ocioso = contorno + dot cinza, sem conexão = `--danger`.
 - **Tema**: `#btnTheme` (ícone lua/sol, `aria-label` "Usar tema claro/escuro" que descreve a ação).
 - **Foco**: `outline:2px solid var(--accent)` com offset 2px em botões e inputs.
 - **Motion**: transições nomeiam propriedade, ≤150ms interativo (anel 300ms); `prefers-reduced-motion` zera tudo.
@@ -195,6 +197,7 @@ Contraste (medido, ver tabela acima): `--secondary` sobre `--bg` 8,32 / 11,06; `
 
 - QR via qrcodejs 1.0.0 (MIT) servido localmente em `/qrcode.min.js`, com fallback em texto. Nada é carregado de fora.
 - Tempo real via SSE (`GET /api/events`): servidor faz broadcast em todo schedule/cancel; página pinta na hora.
+  Toda requisição tem limite de tempo (4s status, 45s ação): sem isso a queda do Wi-Fi não era percebida.
   Polling de `/api/status` é reserva (1s até o stream abrir ou se cair, 5s de reconcile) + `rev` monotônico:
   a página descarta frame com `rev` menor que o atual, exceto logo após queda ou reconexão (`resync`),
   quando o servidor pode ter reiniciado e o `rev` voltou a 0. Render é local: `deadline` + intervalo de 500ms
